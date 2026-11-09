@@ -53,20 +53,27 @@ class RPMDError(Exception):
 
 ################################################################################
 
-def runUmbrellaTrajectory(rpmd, xi_current, p, q, equilibrationSteps, evolutionSteps, kforce, xi_range, saveTrajectory):
+def runUmbrellaTrajectory(rpmd, xi_current, p, q, equilibrationSteps, evolutionSteps, kforce, xi_range, saveTrajectory,strxi,Nwindows):
     """
     Run an individual umbrella integration trajectory, returning the sum of the
     first and second moments of the reaction coordinate at each time step.
     """
     if xi_range is None: xi_range = 0.0
+    if isinstance(saveTrajectory, (tuple, list)):
+        save_trajectory, everycount = saveTrajectory
+    else:
+        save_trajectory, everycount = int(bool(saveTrajectory)), 1
+    if everycount <= 0:
+        raise ValueError('The trajectory output interval must be positive.')
     rpmd.activate()
     steps = 0
+    # print(saveTrajectory)
     while steps < evolutionSteps:
         p1 = numpy.asfortranarray(p.copy())
         q1 = numpy.asfortranarray(q.copy())
-        result = system.equilibrate(0, p1, q1, equilibrationSteps, xi_current, rpmd.potential, kforce, False, saveTrajectory)
+        result = system.equilibrate(0, p1, q1,equilibrationSteps, xi_current, rpmd.potential, kforce, False, save_trajectory,strxi,Nwindows,everycount)
         if result != 0: continue
-        dav, dav2, actualSteps, result = system.umbrella_trajectory(0, p1, q1, evolutionSteps - steps, xi_current, rpmd.potential, kforce, xi_range, saveTrajectory)
+        dav, dav2, actualSteps, result = system.umbrella_trajectory(0, p1, q1, evolutionSteps - steps, xi_current, rpmd.potential, kforce, xi_range, save_trajectory,strxi,Nwindows,everycount)
         steps += actualSteps
         if result != 0: continue
     
@@ -271,6 +278,56 @@ class RPMD:
         system.mode = self.mode
         self.reactants.activate(module=reactants)
         self.thermostat.activate(module=system, Natoms=Natoms, Nbeads=Nbeads)
+
+        numpy.pi=numpy.arccos(numpy.longdouble(-1))
+        C=numpy.zeros([self.Nbeads,self.Nbeads],dtype=numpy.longdouble)
+        factor=numpy.sqrt(numpy.longdouble(1.0)/numpy.longdouble(self.Nbeads),dtype=numpy.longdouble)
+        N=numpy.longdouble(self.Nbeads)
+        for k in range(self.Nbeads):
+            for j in range(self.Nbeads):
+                if k==0:
+                    C[j,k]=factor
+                elif k<=N/2-1:
+                    C[j,k]=factor*numpy.cos(2*numpy.pi*numpy.longdouble(j)*numpy.longdouble(k)/N)
+                elif k==N/2:
+                    C[j,k]=factor*(numpy.longdouble(-1))**numpy.longdouble(j)
+                else:
+                    C[j,k]=factor*numpy.sin(2*numpy.pi*numpy.longdouble(j)*numpy.longdouble(k)/N)
+
+        iCx=numpy.zeros([self.Nbeads,self.Nbeads],dtype=numpy.complex256)
+        iCC=numpy.zeros([self.Nbeads,self.Nbeads],dtype=numpy.complex256)
+        iCx[0,0]=numpy.longdouble(1)
+        iCx[int(self.Nbeads/2),int(self.Nbeads/2)]=1
+
+        for k in range(1,int(self.Nbeads/2)):
+        #     print(k)
+            iCx[k,k]=numpy.longcomplex(1)
+            iCx[k,self.Nbeads-k]=numpy.longcomplex(0-1j)
+            
+        for k in range(int(self.Nbeads/2)+1,int(self.Nbeads)):
+        #     print(k)
+            iCx[k,k]=numpy.longcomplex(0+1j)
+            iCx[k,self.Nbeads-k]=numpy.longcomplex(1)
+            
+        for k in range(self.Nbeads):
+            for j in range(self.Nbeads):   
+                iCC[k,j]=factor*numpy.exp(numpy.longcomplex(-2)*numpy.pi*numpy.longcomplex(j*k)/N*numpy.longcomplex(0+1.0j))
+                
+        C=C.T
+        iCC=numpy.dot(iCC,iCx).real
+        # import matplotlib.pyplot as plt
+        # plt.imshow(numpy.dot(iCC,C))
+        # plt.colorbar()
+        # plt.show()
+        #################################################################################################################
+        #init the dft matrix in rpmdrate_main
+        #################################################################################################################
+        system.init_dft_cc(C,iCC,self.Nbeads)
+        #################################################################################################################
+
+
+
+
         
         Nts = len(self.transitionStates)
         Nforming_bonds = max([ts.formingBonds.shape[0] for ts in self.transitionStates])
@@ -398,7 +455,10 @@ class RPMD:
             # Equilibrate in this window
             logging.info('Generating configuration at xi = {0:.4f} for {1:g} ps...'.format(xi_current, evolutionSteps * self.dt * 2.418884326505e-5))
             p = self.sampleMomentum(Nbeads=Nbeads)
-            result = system.equilibrate(0, p, q, evolutionSteps, xi_current, self.potential, kforce[l], False, False)
+            result = system.equilibrate(
+                0, p, q, evolutionSteps, xi_current, self.potential, kforce[l],
+                False, False, '{0:.8f}'.format(xi_current), l + 1, 1,
+            )
             logging.info('Finished generating configuration at xi = {0:.4f}.'.format(xi_current))
             q_initial[:,:,l] = q[:,:,0]
                         
@@ -411,7 +471,10 @@ class RPMD:
             # Equilibrate in this window
             logging.info('Generating configuration at xi = {0:.4f} for {1:g} ps...'.format(xi_current, evolutionSteps * self.dt * 2.418884326505e-5))
             p = self.sampleMomentum(Nbeads=Nbeads)
-            result = system.equilibrate(0, p, q, evolutionSteps, xi_current, self.potential, kforce[l], False, False)
+            result = system.equilibrate(
+                0, p, q, evolutionSteps, xi_current, self.potential, kforce[l],
+                False, False, '{0:.8f}'.format(xi_current), l + 1, 1,
+            )
             logging.info('Finished generating configuration at xi = {0:.4f}.'.format(xi_current))
             q_initial[:,:,l] = q[:,:,0]
         
@@ -524,14 +587,24 @@ class RPMD:
                 f.close()
                 
         # Load initial configuration using results from generateUmbrellaConfigurations()
+        # for window in windows:
+        #     window.q = numpy.empty((3,self.Natoms,self.Nbeads), order='F')
+        #     for xi, q_initial in self.umbrellaConfigurations:
+        #         if xi >= window.xi:
+        #             break
+        #     for k in range(self.Nbeads):
+        #         window.q[:,:,k] = q_initial
         for window in windows:
             window.q = numpy.empty((3,self.Natoms,self.Nbeads), order='F')
-            for xi, q_initial in self.umbrellaConfigurations:
-                if xi >= window.xi:
-                    break
-            for k in range(self.Nbeads):
-                window.q[:,:,k] = q_initial
-
+            try:
+                #load q using results from Umbrella_sampling_q.npy
+                window.q=numpy.load(os.path.join(os.path.join(workingDirectory, 'umbrella_sampling_{0:.8f}_q.npy'.format(window.xi))))
+            except:
+                for xi, q_initial in self.umbrellaConfigurations:
+                    if xi >= window.xi:
+                        break
+                for k in range(self.Nbeads):
+                    window.q[:,:,k] = q_initial
         # This implementation is breadth-first, as we would rather get some
         # data in all windows than get lots of data in a few windows
         done = False
@@ -540,10 +613,10 @@ class RPMD:
             # Clear trajectories from previous iteration
             results = []
             done = True
-            
+            Nwindows=0
             # Run one trajectory for each window that needs more sampling
             for window in windows:
-
+                Nwindows+=1
                 equilibrationSteps = int(round(window.equilibrationTime / self.dt))
                 evolutionSteps = int(round(window.evolutionTime / self.dt))
             
@@ -556,14 +629,24 @@ class RPMD:
                 
                 # Load initial configuration from last finished trajectory
                 # for this window
+                try:
+                    window.q=numpy.load(os.path.join(os.path.join(workingDirectory, 'umbrella_sampling_{0:.8f}_q.npy'.format(window.xi))))
+                except:
+                    pass
                 q = window.q[:,:,:]
-                
                 # Spawn sampling trajectory in this window
                 windowEvolutionSteps = evolutionSteps
                 windowEquilibrationSteps = equilibrationSteps
                 logging.info('Spawning sampling trajectory at xi = {0:.4f}...'.format(window.xi))
                 p = self.sampleMomentum()
-                args = (self, window.xi, p, q, windowEquilibrationSteps, windowEvolutionSteps, window.kforce, window.xi_range, saveTrajectories)
+                strxi ='{0:.8f}'.format(window.xi)
+                args = (self, window.xi, p, q, 
+                    windowEquilibrationSteps,
+                    windowEvolutionSteps, 
+                    window.kforce, 
+                    window.xi_range, 
+                    saveTrajectories,strxi,Nwindows)
+                # args = (self, window.xi, p, q, windowEquilibrationSteps, windowEvolutionSteps, window.kforce, window.xi_range, saveTrajectories)
                 if pool:
                     results.append([window, pool.apply_async(runUmbrellaTrajectory, args)])
                 else:
@@ -608,7 +691,7 @@ class RPMD:
                 # Also save the geometry to use as the initial geometry for
                 # the next trajectory in this window
                 window.q = q[:,:,:]
-    
+                numpy.save(os.path.join(workingDirectory, 'umbrella_sampling_{0:.8f}_q.npy'.format(window.xi)),window.q)
                 umbrellaFilename = os.path.join(workingDirectory, 'umbrella_sampling_{0:.4f}.dat'.format(window.xi))
                 f = open(umbrellaFilename, 'a')
                 f.write('{0:15.8f} {1:15.8f} {2:11d} {3:15.5e} {4:15.5e}\n'.format(window.av, window.av2, window.count, mean, variance))
@@ -858,7 +941,11 @@ class RPMD:
             while result != 0:
                 q = numpy.asfortranarray(q0.copy())
                 p = self.sampleMomentum()            
-                result = system.equilibrate(0, p, q, equilibrationSteps, self.xi_current, self.potential, 0.0, True, saveParentTrajectory)
+                result = system.equilibrate(
+                    0, p, q, equilibrationSteps, self.xi_current, self.potential,
+                    0.0, True, saveParentTrajectory,
+                    '{0:.8f}'.format(self.xi_current), 0, 1,
+                )
             
             logging.info('Finished equilibrating parent trajectory.')
             logging.info('')
@@ -906,11 +993,19 @@ class RPMD:
                 # Further evolve parent trajectory while constraining to dividing
                 # surface and sampling from Andersen thermostat
                 logging.info('Evolving parent trajectory to {0:g} ps...'.format((parentIter+1) * childSamplingSteps * self.dt * 2.418884326505e-5))
-                result = system.equilibrate(0, p, q, childSamplingSteps, self.xi_current, self.potential, 0.0, True, saveParentTrajectory)
+                result = system.equilibrate(
+                    0, p, q, childSamplingSteps, self.xi_current, self.potential,
+                    0.0, True, saveParentTrajectory,
+                    '{0:.8f}'.format(self.xi_current), 0, 1,
+                )
                 while result != 0:
                     q = numpy.asfortranarray(q0.copy())
                     p = self.sampleMomentum()            
-                    result = system.equilibrate(0, p, q, equilibrationSteps, self.xi_current, self.potential, 0.0, True, saveParentTrajectory)
+                    result = system.equilibrate(
+                        0, p, q, equilibrationSteps, self.xi_current, self.potential,
+                        0.0, True, saveParentTrajectory,
+                        '{0:.8f}'.format(self.xi_current), 0, 1,
+                    )
                 
                 parentIter += 1
             
@@ -1460,10 +1555,15 @@ class RPMD:
         
         # Compute the static factor
         # (Use the same xi_current as used in the recrossing factor calculation)
-        from rpmdrate.interpolate import LinearInterpolator
-        f = LinearInterpolator(self.potentialOfMeanForce[0,:], self.potentialOfMeanForce[1,:])
-        W1 = f(xi_current)
-        W0 = f(0.0)
+        # from rpmdrate.interpolate import LinearInterpolator
+        # f = LinearInterpolator(self.potentialOfMeanForce[0,:], self.potentialOfMeanForce[1,:])
+        # W1 = f(xi_current)
+        # W0 = f(0.0)
+        # staticFactor = float(numpy.exp(-self.beta * (W1 - W0)))
+        a1=(self.potentialOfMeanForce[0,:]-xi_current)**2
+        a2=(self.potentialOfMeanForce[0,:])**2
+        W1=self.potentialOfMeanForce[1,numpy.argmin(a1)]
+        W0=self.potentialOfMeanForce[1,numpy.argmin(a2)]
         staticFactor = float(numpy.exp(-self.beta * (W1 - W0)))
         
         # Correct the rate coefficient to the transition state dividing surface

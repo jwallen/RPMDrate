@@ -36,7 +36,34 @@ module system
     double precision :: mass(MAX_ATOMS)
     integer :: mode
     double precision :: pi = dacos(-1.0d0)
-    
+    double precision, allocatable :: CC(:,:)
+    double precision, allocatable :: ICC(:,:)
+    integer :: ALLCC = 0
+    ! Cached factors for the cyclic-tridiagonal Cayley free-ring propagator.
+    ! The factorization depends only on beta, dt, and Nbeads, not on atom mass.
+    integer :: CAYLEY_NBEADS = 0
+    logical :: CAYLEY_READY = .false.
+    double precision :: CAYLEY_DT = -1.0d0
+    double precision :: CAYLEY_BETA = -1.0d0
+    double precision :: CAYLEY_OFF = 0.0d0
+    double precision :: CAYLEY_S11 = 1.0d0
+    double precision :: CAYLEY_S12 = 0.0d0
+    double precision :: CAYLEY_S21 = 0.0d0
+    double precision :: CAYLEY_S22 = 1.0d0
+    double precision :: CAYLEY_SINV11 = 1.0d0
+    double precision :: CAYLEY_SINV12 = 0.0d0
+    double precision :: CAYLEY_SINV21 = 0.0d0
+    double precision :: CAYLEY_SINV22 = 1.0d0
+    double precision, allocatable :: CAYLEY_INV_DIAG(:)
+    double precision, allocatable :: CAYLEY_L(:)
+    double precision, allocatable :: CAYLEY_Z1(:)
+    double precision, allocatable :: CAYLEY_Z2(:)
+    double precision, allocatable :: CAYLEY_WORK(:,:)
+    double precision :: CAYLEY_ALPHA, CAYLEY_WN2, CAYLEY_PAIR_SCALE
+    logical :: CAYLEY_MASS_READY = .false.
+    integer :: CAYLEY_MASS_NATOMS = 0
+    double precision :: CAYLEY_MASS_SNAPSHOT(MAX_ATOMS) = 0.0d0
+    double precision :: CAYLEY_HALF_DT_MASS(3*MAX_ATOMS), CAYLEY_SPRING_MASS(3*MAX_ATOMS)
     ! The type of thermostat (1 = Andersen, 2 = GLE)
     integer :: thermostat
     
@@ -71,19 +98,19 @@ contains
     ! Returns:
     !   result - 0 if the trajectory evolution was successful, nonzero if unsuccessful
     subroutine equilibrate(t, p, q, Natoms, Nbeads, steps, &
-        xi_current, potential, kforce, constrain, save_trajectory, result)
+        xi_current, potential, kforce, constrain, save_trajectory, result,strxi,NumWindow,everycount)
 
         use transition_state, only: check_for_valid_position
 
         implicit none
         external potential
-        integer, intent(in) :: Natoms, Nbeads
+        integer, intent(in) :: Natoms, Nbeads,NumWindow,everycount
+        character(len=*) :: strxi
         double precision, intent(inout) :: t, p(3,Natoms,Nbeads), q(3,Natoms,Nbeads)
         integer, intent(in) :: steps
         double precision, intent(in) :: xi_current, kforce
         integer, intent(in) :: constrain, save_trajectory
         integer, intent(out) :: result
-
         double precision :: V(Nbeads), dVdq(3,Natoms,Nbeads)
         double precision :: xi, dxi(3,Natoms), d2xi(3,Natoms,3,Natoms)
         double precision :: centroid(3,Natoms)
@@ -106,8 +133,9 @@ contains
         end if
 
         if (save_trajectory .eq. 1) then
-            open(unit=77,file='equilibrate.xyz')
-            open(unit=88,file='equilibrate_centroid.xyz')
+            open(unit=4*NumWindow+900,file='tra/eq_beads/equilibrate_'//strxi//".xyz")
+            open(unit=4*NumWindow+901,file='tra/eq_centroid/equilibrate_centroid_'//strxi//".xyz")
+            open(unit=4*NumWindow+902,file='tra/eq_xi/equilibrate_xi_'//strxi//".dat")
         end if
 
         call get_centroid(q, Natoms, Nbeads, centroid)
@@ -145,9 +173,14 @@ contains
                     exit
                 end if
             end if
-
-            if (save_trajectory .eq. 1) call update_vmd_output(q, Natoms, Nbeads, 77, 88)
-
+            ! write 
+            if (save_trajectory .eq. 1) then
+                if (mod(step,everycount) .eq. 1) then
+                    call get_centroid(q, Natoms, Nbeads, centroid)
+                    ! call get_reaction_coordinate(centroid, Natoms, xi_current, xi_new, dxi_new, d2xi_new)
+                    call update_vmd_output(q, Natoms, Nbeads, xi ,NumWindow*4+900, NumWindow*4+901,NumWindow*4+902)
+                end if
+            end if 
             ! Apply Andersen thermostat (if turned on)
             if (thermostat .eq. 1) then
                 if (mod(step, andersen_sampling_steps) .eq. 0) call sample_momentum(p, mass, beta, Natoms, Nbeads)
@@ -166,8 +199,9 @@ contains
         end if
 
         if (save_trajectory .eq. 1) then
-            close(unit=77)
-            close(unit=88)
+            close(unit=4*NumWindow+900)
+            close(unit=4*NumWindow+901)
+            close(unit=4*NumWindow+902)
         end if
 
     end subroutine equilibrate
@@ -209,10 +243,10 @@ contains
 
         result = 0
 
-        if (save_trajectory .eq. 1) then
-            open(unit=777,file='child.xyz')
-            open(unit=888,file='child_centroid.xyz')
-        end if
+        ! if (save_trajectory .eq. 1) then
+        !     open(unit=777,file='child.xyz')
+        !     open(unit=888,file='child_centroid.xyz')
+        ! end if
 
         call get_centroid(q, Natoms, Nbeads, centroid)
         call get_reaction_coordinate(centroid, Natoms, xi_current, xi, dxi, d2xi)
@@ -228,40 +262,44 @@ contains
         if (vs .gt. 0) kappa_denom = kappa_denom + vs / fs
 
         do step = 1, steps
-            call verlet_step(t, p, q, V, dVdq, xi, dxi, d2xi, Natoms, Nbeads, &
+            call verlet_step_nve_cayley(t, p, q, V, dVdq, xi, dxi, d2xi, Natoms, Nbeads, &
                 xi_current, potential, 0.d0, 0, result)
             if (result .ne. 0) exit
-            if (save_trajectory .eq. 1) call update_vmd_output(q, Natoms, Nbeads, 777, 888)
+            ! if (save_trajectory .eq. 1) then
+            ! if (mod(step,5000) .eq. 1) then 
+            !     call update_vmd_output(q, Natoms, Nbeads, 777, 888)
             if (xi .gt. 0) kappa_num(step) = kappa_num(step) + vs / fs
         end do
 
-        if (save_trajectory .eq. 1) then
-            close(unit=777)
-            close(unit=888)
-        end if
+        ! if (save_trajectory .eq. 1) then
+        !     close(unit=777)
+        !     close(unit=888)
+        ! end if
 
     end subroutine recrossing_trajectory
 
     subroutine umbrella_trajectory(t, p, q, Natoms, Nbeads, steps, &
         xi_current, potential, kforce, xi_range, save_trajectory, av, av2, &
-        actual_steps, result)
+        actual_steps, result,strxi,NumWindow,everycount)
 
         use transition_state, only: check_for_valid_position, check_values
 
         implicit none
-        external potential
-        integer, intent(in) :: Natoms, Nbeads
-        double precision, intent(inout) :: t, p(3,Natoms,Nbeads), q(3,Natoms,Nbeads)
-        double precision, intent(in) :: xi_current, kforce, xi_range
-        integer, intent(in) :: steps
-        integer, intent(in) :: save_trajectory
-        double precision, intent(out) :: av, av2
-        integer, intent(out) :: actual_steps, result
-
-        double precision :: V(Nbeads), dVdq(3,Natoms,Nbeads)
-        double precision :: xi, dxi(3,Natoms), d2xi(3,Natoms,3,Natoms)
-        double precision :: centroid(3,Natoms)
-        integer :: step, andersen_sampling_steps
+            external potential
+            integer, intent(in) :: Natoms, Nbeads
+            integer, intent(in) :: NumWindow,everycount
+            character(len=*) :: strxi
+            double precision, intent(inout) :: t, p(3,Natoms,Nbeads), q(3,Natoms,Nbeads)
+            double precision, intent(in) :: xi_current, kforce, xi_range
+            integer, intent(in) :: steps
+            integer, intent(in) :: save_trajectory
+            double precision, intent(out) :: av, av2
+            integer, intent(out) :: actual_steps, result
+            double precision :: xi_new, dxi_new, d2xi_new
+            double precision :: V(Nbeads), dVdq(3,Natoms,Nbeads)
+            double precision :: xi, dxi(3,Natoms), d2xi(3,Natoms,3,Natoms)
+            double precision :: centroid(3,Natoms)
+            integer :: step, andersen_sampling_steps
 
         result = 0
         actual_steps = 0
@@ -282,10 +320,11 @@ contains
         if (thermostat .eq. 2) then
             call gle_initialize(dt, Natoms, Nbeads, gle_A(1:gle_Ns+1,1:gle_Ns+1), gle_C(1:gle_Ns+1,1:gle_Ns+1), gle_Ns)
         end if
-
+        ! write open file to write trajectory
         if (save_trajectory .eq. 1) then
-            open(unit=777,file='child.xyz')
-            open(unit=888,file='child_centroid.xyz')
+            open(unit=NumWindow*4+10,file='tra/child_beads/child_'//strxi//".xyz")
+            open(unit=NumWindow*4+11,file='tra/child_centroid/child_centroid_'//strxi//".xyz")
+            open(unit=NumWindow*4+12,file='tra/child_xi/child_xi_'//strxi//".dat")
         end if
 
         call get_centroid(q, Natoms, Nbeads, centroid)
@@ -329,8 +368,13 @@ contains
                 exit
             end if
 
-            if (save_trajectory .eq. 1) call update_vmd_output(q, Natoms, Nbeads, 777, 888)
-
+            if (save_trajectory .eq. 1) then
+                if (mod(step,everycount) .eq. 1) then
+                    call get_centroid(q, Natoms, Nbeads, centroid)
+                    ! call get_reaction_coordinate(centroid, Natoms, xi_current, xi_new, dxi_new, d2xi_new)
+                    call update_vmd_output(q, Natoms, Nbeads, xi ,NumWindow*4+10, NumWindow*4+11,NumWindow*4+12)
+                end if
+            end if
             av = av + xi
             av2 = av2 + xi * xi
 
@@ -354,8 +398,9 @@ contains
         end if
 
         if (save_trajectory .eq. 1) then
-            close(unit=777)
-            close(unit=888)
+            close(unit=4*NumWindow+10)
+            close(unit=4*NumWindow+11)
+            close(unit=4*NumWindow+12)
         end if
 
     end subroutine umbrella_trajectory
@@ -389,7 +434,6 @@ contains
     !   result - A flag that indicates if the time step completed successfully (if zero) or that an error occurred (if nonzero)
     subroutine verlet_step(t, p, q, V, dVdq, xi, dxi, d2xi, Natoms, Nbeads, &
         xi_current, potential, kforce, constrain, result)
-
         implicit none
         external potential, reactants_surface, transition_state_surface
         integer, intent(in) :: Natoms, Nbeads
@@ -419,10 +463,9 @@ contains
                 end do
             end do
         else
-            ! For multiple beads, we update the positions and momenta for the
-            ! harmonic free ring term in the Hamiltonian by transforming to
-            ! and from normal mode space
-            call free_ring_polymer_step(p, q, Natoms, Nbeads)
+            ! For multiple beads, update the harmonic free-ring term with the
+            ! cyclic-tridiagonal Cayley propagator.
+            call free_ring_polymer_cayley_step(p, q, Natoms, Nbeads)
         end if
 
         ! If constrain is on, the evolution will be constrained to the
@@ -453,11 +496,254 @@ contains
 
     end subroutine verlet_step
 
-    ! Update the positions and momenta of each atom in each free ring polymer
-    ! bead for the term in the Hamiltonian describing the harmonic free ring
-    ! polymer interactions. This is most efficiently done in normal mode space;
-    ! this function therefore uses fast Fourier transforms (from the FFTW3
-    ! library) to transform to and from normal mode space.
+    ! Advance an unconstrained NVE trajectory using the cyclic-tridiagonal
+    ! Cayley free-ring propagator.  This is kept separate from verlet_step so
+    ! the recrossing path can update its reaction coordinate without applying
+    ! umbrella or constraint forces; all production free-ring paths use Cayley.
+    subroutine verlet_step_nve_cayley(t, p, q, V, dVdq, xi, dxi, d2xi, Natoms, Nbeads, &
+        xi_current, potential, kforce, constrain, result)
+        implicit none
+        external potential
+        integer, intent(in) :: Natoms, Nbeads
+        double precision, intent(inout) :: t, p(3,Natoms,Nbeads), q(3,Natoms,Nbeads)
+        double precision, intent(inout) :: V(Nbeads), dVdq(3,Natoms,Nbeads)
+        double precision, intent(inout) :: xi, dxi(3,Natoms), d2xi(3,Natoms,3,Natoms)
+        double precision, intent(in) :: xi_current, kforce
+        integer, intent(in) :: constrain
+        integer, intent(out) :: result
+        double precision :: centroid(3,Natoms)
+
+        result = 0
+
+        ! The NVE split is the same physical-potential kick used by the
+        ! existing Verlet path, with only the free-ring substep replaced.
+        p = p - 0.5d0 * dt * dVdq
+        call free_ring_polymer_cayley_step(p, q, Natoms, Nbeads)
+
+        call get_centroid(q, Natoms, Nbeads, centroid)
+        call get_reaction_coordinate(centroid, Natoms, xi_current, xi, dxi, d2xi)
+        call potential(q, V, dVdq, Natoms, Nbeads, result)
+        if (result > 0) return
+
+        p = p - 0.5d0 * dt * dVdq
+        t = t + dt
+    end subroutine verlet_step_nve_cayley
+    
+subroutine init_dft_CC(Nbeads,dftCC,idftCC)
+        implicit none
+        integer, intent(in) :: Nbeads
+        double precision, intent(in) :: dftCC(Nbeads,Nbeads)
+        double precision, intent(in) :: idftCC(Nbeads,Nbeads)
+        if (ALLCC==0) then
+          allocate(CC(Nbeads,Nbeads))
+          allocate(ICC(Nbeads,Nbeads))
+          CC=dftCC
+          ICC=idftCC
+          ALLCC=1
+        end if
+        ! write(*,*)CC
+      end subroutine init_dft_CC
+
+    ! Prepare the Thomas factors and the fixed rank-two cyclic correction for
+    ! M = I + alpha L, where L is the periodic bead Laplacian and
+    ! alpha = (dt * omega_P)**2 / 4.  The factors are reused for every atom,
+    ! Cartesian component, and time step with the same beta, dt, and Nbeads.
+    subroutine cayley_prepare(Nbeads)
+        implicit none
+        integer, intent(in) :: Nbeads
+        integer :: k
+        double precision :: alpha, off, det
+        double precision, allocatable :: rhs(:)
+
+        if (Nbeads .le. 0) return
+        if (CAYLEY_READY .and. CAYLEY_NBEADS .eq. Nbeads .and. &
+            CAYLEY_DT .eq. dt .and. CAYLEY_BETA .eq. beta) return
+
+        if (allocated(CAYLEY_INV_DIAG)) deallocate(CAYLEY_INV_DIAG)
+        if (allocated(CAYLEY_L)) deallocate(CAYLEY_L)
+        if (allocated(CAYLEY_Z1)) deallocate(CAYLEY_Z1)
+        if (allocated(CAYLEY_Z2)) deallocate(CAYLEY_Z2)
+
+        CAYLEY_READY = .false.
+        CAYLEY_NBEADS = Nbeads
+        CAYLEY_DT = dt
+        CAYLEY_BETA = beta
+        CAYLEY_WN2 = (dble(Nbeads) / beta)**2
+        CAYLEY_ALPHA = 0.25d0 * dt * dt * CAYLEY_WN2
+        CAYLEY_MASS_READY = .false.
+
+        if (Nbeads .lt. 3) then
+            CAYLEY_PAIR_SCALE = 1.0d0 / (1.0d0 + 4.0d0 * CAYLEY_ALPHA)
+            CAYLEY_READY = .true.
+            return
+        end if
+
+        alpha = CAYLEY_ALPHA
+        off = -alpha
+        CAYLEY_OFF = off
+        allocate(CAYLEY_INV_DIAG(Nbeads), CAYLEY_L(Nbeads))
+        allocate(CAYLEY_Z1(Nbeads), CAYLEY_Z2(Nbeads))
+
+        ! LDL-like Thomas factors for the open tridiagonal matrix T.
+        CAYLEY_INV_DIAG(1) = 1.0d0 / (1.0d0 + 2.0d0 * alpha)
+        CAYLEY_L(1) = 0.0d0
+        do k = 2, Nbeads
+            CAYLEY_L(k) = off * CAYLEY_INV_DIAG(k-1)
+            CAYLEY_INV_DIAG(k) = 1.0d0 / (1.0d0 + 2.0d0 * alpha - CAYLEY_L(k) * off)
+        end do
+
+        allocate(rhs(Nbeads))
+        rhs = 0.0d0
+        rhs(1) = off
+        call cayley_solve_tridiagonal(rhs, CAYLEY_Z1, Nbeads)
+        rhs = 0.0d0
+        rhs(Nbeads) = off
+        call cayley_solve_tridiagonal(rhs, CAYLEY_Z2, Nbeads)
+        deallocate(rhs)
+
+        ! M = T + U V^T, with U=(off*e_1, off*e_P) and
+        ! V=(e_P, e_1).  The 2x2 Woodbury system is I + V^T T^{-1} U.
+        CAYLEY_S11 = 1.0d0 + CAYLEY_Z1(Nbeads)
+        CAYLEY_S12 = CAYLEY_Z2(Nbeads)
+        CAYLEY_S21 = CAYLEY_Z1(1)
+        CAYLEY_S22 = 1.0d0 + CAYLEY_Z2(1)
+        det = CAYLEY_S11 * CAYLEY_S22 - CAYLEY_S12 * CAYLEY_S21
+        CAYLEY_SINV11 = CAYLEY_S22 / det
+        CAYLEY_SINV12 = -CAYLEY_S12 / det
+        CAYLEY_SINV21 = -CAYLEY_S21 / det
+        CAYLEY_SINV22 = CAYLEY_S11 / det
+        CAYLEY_READY = .true.
+    end subroutine cayley_prepare
+
+    ! Solve the open tridiagonal factor T produced by cayley_prepare.
+    subroutine cayley_solve_tridiagonal(rhs, x, Nbeads)
+        implicit none
+        integer, intent(in) :: Nbeads
+        double precision, intent(in) :: rhs(Nbeads)
+        double precision, intent(out) :: x(Nbeads)
+        double precision :: y(Nbeads)
+        integer :: k
+
+        y(1) = rhs(1)
+        do k = 2, Nbeads
+            y(k) = rhs(k) - CAYLEY_L(k) * y(k-1)
+        end do
+        x(Nbeads) = y(Nbeads) * CAYLEY_INV_DIAG(Nbeads)
+        do k = Nbeads-1, 1, -1
+            x(k) = (y(k) - CAYLEY_OFF * x(k+1)) * CAYLEY_INV_DIAG(k)
+        end do
+    end subroutine cayley_solve_tridiagonal
+
+    ! Solve all Cartesian rings together: adjacent atom/components are contiguous
+    ! and independent, so the bead recurrence can vectorize across them.  The
+    ! last two columns hold the fixed rank-two correction without new allocation.
+    subroutine cayley_solve_cyclic(x, Nd, Nbeads)
+        implicit none
+        integer, intent(in) :: Nd, Nbeads
+        double precision, intent(inout) :: x(Nd,Nbeads+2)
+        integer :: k
+
+        do k = 2, Nbeads
+            x(:,k) = x(:,k) - CAYLEY_L(k) * x(:,k-1)
+        end do
+        x(:,Nbeads) = x(:,Nbeads) * CAYLEY_INV_DIAG(Nbeads)
+        do k = Nbeads-1, 1, -1
+            x(:,k) = (x(:,k) - CAYLEY_OFF * x(:,k+1)) * CAYLEY_INV_DIAG(k)
+        end do
+        x(:,Nbeads+1) = CAYLEY_SINV11 * x(:,Nbeads) + CAYLEY_SINV12 * x(:,1)
+        x(:,Nbeads+2) = CAYLEY_SINV21 * x(:,Nbeads) + CAYLEY_SINV22 * x(:,1)
+        do k = 1, Nbeads
+            x(:,k) = x(:,k) - CAYLEY_Z1(k) * x(:,Nbeads+1) - CAYLEY_Z2(k) * x(:,Nbeads+2)
+        end do
+    end subroutine cayley_solve_cyclic
+
+    ! Apply one full Cayley step to the free ring Hamiltonian.  The explicit
+    ! Nbeads=1 and Nbeads=2 branches preserve the zero-mode and doubled-edge
+    ! Laplacian conventions of a periodic ring.
+    subroutine free_ring_polymer_cayley_step(p, q, Natoms, Nbeads)
+        implicit none
+        integer, intent(in) :: Natoms, Nbeads
+        double precision, intent(inout) :: p(3,Natoms,Nbeads), q(3,Natoms,Nbeads)
+        integer :: j
+
+        if (Nbeads .le. 0) return
+        call cayley_prepare(Nbeads)
+        if (.not.CAYLEY_MASS_READY .or. CAYLEY_MASS_NATOMS .ne. Natoms .or. &
+            any(CAYLEY_MASS_SNAPSHOT(1:Natoms) .ne. mass(1:Natoms))) then
+            do j = 1, Natoms
+                CAYLEY_HALF_DT_MASS(3*j-2:3*j) = 0.5d0 * dt / mass(j)
+                CAYLEY_SPRING_MASS(3*j-2:3*j) = dt * mass(j) * CAYLEY_WN2
+            end do
+            CAYLEY_MASS_SNAPSHOT(1:Natoms) = mass(1:Natoms)
+            CAYLEY_MASS_NATOMS = Natoms
+            CAYLEY_MASS_READY = .true.
+        end if
+
+        ! Explicit-shape sequence association gives a contiguous Nd-by-P view
+        ! of the same arrays, while the public/f2py interface keeps rank three.
+        call free_ring_polymer_cayley_nd(p, q, 3*Natoms, Nbeads)
+    end subroutine free_ring_polymer_cayley_step
+
+    subroutine free_ring_polymer_cayley_nd(p, q, Nd, Nbeads)
+        implicit none
+        integer, intent(in) :: Nd, Nbeads
+        double precision, intent(inout) :: p(Nd,Nbeads), q(Nd,Nbeads)
+        double precision :: alpha, b1, b2, mid1, mid2, impulse
+        integer :: i, k, km, kp
+
+        if (Nbeads .eq. 1) then
+            q(:,1) = q(:,1) + 2.0d0 * CAYLEY_HALF_DT_MASS(1:Nd) * p(:,1)
+            return
+        end if
+
+        if (Nbeads .eq. 2) then
+            alpha = CAYLEY_ALPHA
+            do i = 1, Nd
+                b1 = q(i,1) + CAYLEY_HALF_DT_MASS(i) * p(i,1)
+                b2 = q(i,2) + CAYLEY_HALF_DT_MASS(i) * p(i,2)
+                mid1 = ((1.0d0 + 2.0d0 * alpha) * b1 + 2.0d0 * alpha * b2) * CAYLEY_PAIR_SCALE
+                mid2 = (2.0d0 * alpha * b1 + (1.0d0 + 2.0d0 * alpha) * b2) * CAYLEY_PAIR_SCALE
+                impulse = 2.0d0 * CAYLEY_SPRING_MASS(i) * (mid1 - mid2)
+                p(i,1) = p(i,1) - impulse
+                p(i,2) = p(i,2) + impulse
+                q(i,1) = 2.0d0 * mid1 - q(i,1)
+                q(i,2) = 2.0d0 * mid2 - q(i,2)
+            end do
+            return
+        end if
+
+        if (allocated(CAYLEY_WORK)) then
+            if (size(CAYLEY_WORK,1) .ne. Nd .or. size(CAYLEY_WORK,2) .ne. Nbeads+2) deallocate(CAYLEY_WORK)
+        end if
+        if (.not.allocated(CAYLEY_WORK)) allocate(CAYLEY_WORK(Nd,Nbeads+2))
+
+        ! The same Cayley map in midpoint form: M q_mid = q + dt*p/(2*m),
+        ! q_new = 2*q_mid - q, p_new = p - dt*m*omega_P**2*L*q_mid.
+        do k = 1, Nbeads
+            CAYLEY_WORK(:,k) = q(:,k) + CAYLEY_HALF_DT_MASS(1:Nd) * p(:,k)
+        end do
+        call cayley_solve_cyclic(CAYLEY_WORK, Nd, Nbeads)
+        do k = 1, Nbeads
+            km = k - 1
+            if (km .lt. 1) km = Nbeads
+            kp = k + 1
+            if (kp .gt. Nbeads) kp = 1
+            p(:,k) = p(:,k) - CAYLEY_SPRING_MASS(1:Nd) * &
+                (2.0d0 * CAYLEY_WORK(:,k) - CAYLEY_WORK(:,km) - CAYLEY_WORK(:,kp))
+            q(:,k) = 2.0d0 * CAYLEY_WORK(:,k) - q(:,k)
+        end do
+    end subroutine free_ring_polymer_cayley_nd
+    ! Public free-ring entry point.  All production free-ring steps use the
+    ! cyclic-tridiagonal Cayley propagator; the previous normal-mode routine
+    ! remains below under a reference name for numerical comparisons.
+    subroutine free_ring_polymer_step(p, q, Natoms, Nbeads)
+        implicit none
+        integer, intent(in) :: Natoms, Nbeads
+        double precision, intent(inout) :: p(3,Natoms,Nbeads), q(3,Natoms,Nbeads)
+        call free_ring_polymer_cayley_step(p, q, Natoms, Nbeads)
+    end subroutine free_ring_polymer_step
+
+    ! Reference exact normal-mode free-ring propagator retained for diagnostics.
     ! Parameters:
     !   p - The momentum of each bead in each atom
     !   q - The position of each bead in each atom
@@ -466,7 +752,7 @@ contains
     ! Returns:
     !   p - The updated momentum of each bead in each atom
     !   q - The updated position of each bead in each atom
-    subroutine free_ring_polymer_step(p, q, Natoms, Nbeads)
+    subroutine free_ring_polymer_normal_mode_step(p, q, Natoms, Nbeads)
 
         implicit none
         integer, intent(in) :: Natoms, Nbeads
@@ -479,8 +765,8 @@ contains
         ! Transform to normal mode space
         do i = 1, 3
             do j = 1, Natoms
-                call rfft(p(i,j,:), Nbeads)
-                call rfft(q(i,j,:), Nbeads)
+                p(i,j,:)=matmul (CC,p(i,j,:))
+                q(i,j,:)=matmul (CC,q(i,j,:))
             end do
         end do
 
@@ -527,12 +813,12 @@ contains
         ! Transform back to Cartesian space
         do i = 1, 3
             do j = 1, Natoms
-                call irfft(p(i,j,:), Nbeads)
-                call irfft(q(i,j,:), Nbeads)
+                p(i,j,:)=matmul (ICC,p(i,j,:))
+                q(i,j,:)=matmul (ICC,q(i,j,:))
             end do
         end do
 
-    end subroutine free_ring_polymer_step
+    end subroutine free_ring_polymer_normal_mode_step
 
     ! Constrain the position and the momentum to the dividing surface, using the
     ! SHAKE/RATTLE algorithm.
@@ -1092,17 +1378,18 @@ contains
     !   Nbeads - The number of beads to use per atom
     !   beads_file_number - The output file number to save all beads to
     !   centroid_file_number - The output file number to save the centroids to
-    subroutine update_vmd_output(q, Natoms, Nbeads, beads_file_number, centroid_file_number)
+    subroutine update_vmd_output(q, Natoms, Nbeads, xi, beads_file_number, centroid_file_number,xi_file_number)
 
         integer, intent(in) :: Natoms, Nbeads
         double precision, intent(in) :: q(3,Natoms,Nbeads)
-        integer, intent(in) :: beads_file_number, centroid_file_number
+        double precision, intent(in) :: xi
+        integer, intent(in) :: beads_file_number, centroid_file_number, xi_file_number
         integer :: j, k
 
         double precision :: centroid(3,Natoms)
 
         call get_centroid(q, Natoms, Nbeads, centroid)
-
+        
         write(beads_file_number,fmt='(I6)') Natoms * Nbeads
         write(beads_file_number,fmt='(A)')
         do j = 1, Natoms
@@ -1116,6 +1403,8 @@ contains
         do j = 1, Natoms
             write(centroid_file_number,fmt='(I4,3F11.6)') j, centroid(1,j), centroid(2,j), centroid(3,j)
         end do
+
+        write(xi_file_number,fmt='(F11.6)') xi
 
     end subroutine
 
